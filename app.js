@@ -208,8 +208,9 @@ let lastLoad = 0;
 
 const SOURCES = ['manual', 'sms', 'auto'];
 function cleanItem(i) {
-  return { date: i.date, time: i.time || '', type: i.type, category: i.category, user: Math.min(4, Math.max(0, +i.user || 0)),
-    method: i.method || '', memo: i.memo || '', amount: Math.round(+i.amount) || 0,
+  // 시간·결제수단·내용은 화면에 그대로 들어가므로 형식과 길이를 여기서 한 번 더 정리 (조작된 백업 파일 대비)
+  return { date: i.date, time: /^\d{1,2}:\d{2}(:\d{2})?$/.test(i.time) ? i.time : '', type: i.type, category: i.category, user: Math.min(4, Math.max(0, +i.user || 0)),
+    method: String(i.method || '').slice(0, 40), memo: String(i.memo || '').slice(0, 200), amount: Math.round(+i.amount) || 0,
     recurring_id: i.recurring_id || null, rec_month: i.rec_month || null,
     source: SOURCES.includes(i.source) ? i.source : (i.recurring_id ? 'auto' : 'manual') };
 }
@@ -405,8 +406,17 @@ async function generateRecurring() {
   return rows.length;
 }
 async function saveRecurring(r) {
-  const clean = { id: r.id || uuid(), title: r.title, type: r.type, category: r.category, user: r.user, method: r.method || '',
-    day: r.day, versions: r.versions || [], skips: r.skips || [], end_month: r.end_month || null, installment: r.installment || null };
+  // 백업 파일에서 온 값도 지나가므로 숫자·형식을 정리 (화면에 그대로 들어가는 값들)
+  const ym = v => typeof v === 'string' && /^\d{4}-\d{2}$/.test(v) ? v : null;
+  const inst = r.installment && typeof r.installment === 'object' ? {
+    total: Math.round(+r.installment.total) || 0, months: Math.min(60, Math.max(1, Math.round(+r.installment.months) || 1)),
+    start: ym(r.installment.start) || thisMonth(),
+    ...(r.installment.payoff && /^\d{4}-\d{2}-\d{2}$/.test(r.installment.payoff) ? { payoff: r.installment.payoff } : {}) } : null;
+  const clean = { id: String(r.id || '').replace(/[^\w-]/g, '').slice(0, 80) || uuid(), title: String(r.title || '').slice(0, 100),
+    type: Object.hasOwn(TYPES, r.type) ? r.type : 'expense', category: r.category, user: Math.min(4, Math.max(0, +r.user || 0)),
+    method: String(r.method || '').slice(0, 40), day: Math.min(31, Math.max(1, Math.round(+r.day) || 1)),
+    versions: Array.isArray(r.versions) ? r.versions.filter(v => v && ym(v.from)).map(v => ({ from: v.from, amount: Math.round(+v.amount) || 0 })) : [],
+    skips: Array.isArray(r.skips) ? r.skips.filter(ym) : [], end_month: ym(r.end_month), installment: inst };
   if (state.recurring.some(x => x.id === clean.id)) state.recurring = state.recurring.map(x => x.id === clean.id ? clean : x);
   else state.recurring.push(clean);
   return clean;
@@ -423,7 +433,7 @@ async function changeRecurringAmount(r, amount, from) {
 /* ---------- 가져오기(백업) — 지금 가계부를 통째로 바꿈 (가족 휴대폰에도 반영) ---------- */
 async function importData(s) {
   const fixCat = (t, c) => { c = RENAMED[c] || c; return CATS[t]?.includes(c) ? c : DEFAULT_CAT[t]; };
-  const items = (s.items || []).filter(i => TYPES[i.type] && i.date).map(i => ({
+  const items = (Array.isArray(s.items) ? s.items : []).filter(i => i && Object.hasOwn(TYPES, i.type) && /^\d{4}-\d{2}-\d{2}$/.test(i.date)).map(i => ({
     ...cleanItem({ ...i, category: fixCat(i.type, i.category) }),
     id: typeof i.id === 'string' && /^[\w-]{6,80}$/.test(i.id) ? i.id : undefined
   })).filter(i => i.amount);
@@ -1000,8 +1010,8 @@ function renderLedger() {
   $('list').innerHTML = rows.length ? rows.map(i => {
     const refund = i.type === 'expense' && i.amount < 0;
     const d = searching && !i.date.startsWith(m.slice(0, 4)) ? i.date.slice(2).replace(/-/g, '.') : i.date.slice(5).replace('-', '.');
-    return `<tr data-id="${i.id}">
-      <td class="d">${d}${i.time ? `<small>${i.time}</small>` : ''}</td>
+    return `<tr data-id="${esc(i.id)}">
+      <td class="d">${esc(d)}${i.time ? `<small>${esc(i.time)}</small>` : ''}</td>
       <td class="t"><b>${catLabel(i.category)}</b><span class="memo">${esc(i.memo)}</span>
         <small>${userBadge(i.user)} · ${TYPES[i.type]}${i.method ? ' · ' + esc(i.method) : ''}${refund ? ' · <span class="chip">취소/환불</span>' : ''}${srcTag(i) ? ' · ' + srcTag(i) : ''}</small></td>
       <td class="num amt ${refund ? 'refund' : i.type}">${fmt(i.amount)}</td>
@@ -1859,7 +1869,7 @@ function renderInstallments() {
   const active = list.filter(x => !x.s.done);
   const monthly = sum(active.map(x => x.s.next?.amount || 0)), remain = sum(active.map(x => x.s.remain));
   $('instSum').innerHTML = active.length ? `진행 중 ${active.length}건 · 남은 금액 <b>${won(remain)}</b>` : '';
-  $('instList').innerHTML = list.length ? list.map(({ r, s }) => `<div class="rec inst ${s.done ? 'stopped' : ''}" data-id="${r.id}">
+  $('instList').innerHTML = list.length ? list.map(({ r, s }) => `<div class="rec inst ${s.done ? 'stopped' : ''}" data-id="${esc(r.id)}">
       <div>
         <div class="name">${esc(r.title)} <span class="chip">${s.done ? (r.installment.payoff ? '중도 완납' : '완납') : `${s.paidN}/${s.n}회`}</span></div>
         <div class="meta">${catLabel(r.category)} · ${userBadge(r.user)}${r.method ? ' · ' + esc(r.method) : ''} · 총 ${won(r.installment.total)} · ${r.installment.months}개월 · ${monthLabel(r.installment.start)}~${monthLabel(s.last)} · 매월 ${r.day}일</div>
@@ -1943,7 +1953,7 @@ function renderRecurring() {
     const cur = recAmount(r, now), nxt = recAmount(r, next), start = recStart(r);
     const stopped = r.end_month && r.end_month < next;
     const upcoming = sortedVersions(r).filter(v => v.from > now).map(v => `${monthLabel(v.from)}부터 ${won(v.amount)}`).join(' · ');
-    return `<div class="rec ${stopped ? 'stopped' : ''}" data-id="${r.id}">
+    return `<div class="rec ${stopped ? 'stopped' : ''}" data-id="${esc(r.id)}">
       <div>
         <div class="name">${esc(r.title)} <span class="chip">${TYPES[r.type]}</span>${stopped ? ' <span class="chip">중지됨</span>' : ''}</div>
         <div class="meta">${esc(r.category)} · ${userBadge(r.user)} · 매월 ${r.day}일${r.method ? ' · ' + esc(r.method) : ''} · ${monthLabel(start)} 시작${r.end_month ? ` · ${monthLabel(r.end_month)}까지` : ''}</div>
@@ -2175,7 +2185,7 @@ function readShare(s) {
   const owner = String(s.owner || '가족').slice(0, 12);
   const old = family[s.ledgerId];
   if (old && old.exported > String(s.exported)) return { ok: false, msg: `${owner} 님은 이미 더 최근 파일이 들어 있어요` };
-  const items = s.items.filter(i => TYPES[i.type] && /^\d{4}-\d{2}-\d{2}$/.test(i.date) && +i.amount).map(i => ({
+  const items = s.items.filter(i => i && Object.hasOwn(TYPES, i.type) && /^\d{4}-\d{2}-\d{2}$/.test(i.date) && +i.amount).map(i => ({
     id: String(i.id || ''), date: i.date, type: i.type, category: CATS[i.type].includes(i.category) ? i.category : DEFAULT_CAT[i.type],
     user: Math.min(4, Math.max(0, +i.user || 0)), memo: String(i.memo || '').slice(0, 200), amount: Math.round(+i.amount) }));
   family[s.ledgerId] = { owner, avatar: AVATARS.includes(s.avatar) ? s.avatar : '', users: Array.isArray(s.users) ? s.users.slice(0, 5).map(x => String(x).slice(0, 12)) : [owner],
